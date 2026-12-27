@@ -1,4 +1,5 @@
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,83 +23,114 @@ static int tokenize(char *line, char **argv, int max_args) {
   return argc;
 }
 
-static void run_pipe(char **left, char **right) {
-  int fds[2]; // Makes int array for two file descriptors
-  if (pipe(fds) < 0) {
-    perror("pipe");
-    return;
-  }
-  pid_t p1 = fork();
-  if (p1 == 0) {
-    dup2(fds[1],
-         STDOUT_FILENO); // Redirects STDOUT_FILENO to the pipe's write end
-    close(fds[0]);       // Closing the fds that are unneeded post fork
-    close(fds[1]);
-    execvp(left[0], left);
-    _exit(1);
-  }
-  pid_t p2 = fork();
-  if (p2 == 0) {
-    dup2(fds[0], STDIN_FILENO); // Redirects STDIN_FILENO to read from fds[0]
-    close(fds[0]);
-    close(fds[1]);
-    execvp(right[0], right);
-    _exit(1);
-  }
-  close(fds[0]);
-  close(fds[1]);
-  waitpid(p1, NULL, 0);
-  waitpid(p2, NULL, 0);
-}
-static void run_command(char **argv) {
-  const char *outfile =
-      NULL; // Const char * means the chars, not the pointer, are immutable
+static void exec_with_redirs(char **argv) {
+  signal(SIGINT, SIG_DFL);
+  const char *infile = NULL;
+  const char *outfile = NULL;
+  int out = 0;
   for (int i = 0; argv[i] != NULL; i++) {
-    if (strcmp(argv[i], ">") == 0) { // 0 means match
-      outfile = argv[i + 1];
+    if (strcmp(argv[i], "<") == 0) {
+      infile = argv[++i]; // skip "<" and grab the filename
+      if (infile == NULL) {
+        fprintf(stderr, "mysh: missing filename after <\n");
+        _exit(1);
+      }
+    } else if (strcmp(argv[i], ">") == 0) {
+      outfile = argv[++i]; // skip ">" and grab the filename
       if (outfile == NULL) {
         fprintf(stderr, "mysh: missing filename after >\n");
-        return;
+        _exit(1);
       }
-      argv[i] = NULL;
-      break;
+    } else {
+      argv[out++] = argv[i]; // keep normal command args
     }
+  }
 
+  argv[out] = NULL;
+  if (outfile != NULL) {
+    int fd_out = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd_out < 0) {
+      perror("open");
+      _exit(1);
+    }
+    dup2(fd_out, STDOUT_FILENO);
+    close(fd_out);
+  }
+
+  if (infile != NULL) {
+    int fd_in = open(infile, O_RDONLY);
+    if (fd_in < 0) {
+      perror("open");
+      _exit(1);
+    }
+    dup2(fd_in, STDIN_FILENO);
+    close(fd_in);
+  }
+
+  execvp(argv[0], argv);
+  perror(argv[0]);
+
+  _exit(1);
+}
+
+static void run_command(char **argv) {
+  char **cmds[MAX_ARGS];
+  int ncmds = 0;
+  cmds[ncmds++] = argv;
+
+  for (int i = 0; argv[i] != NULL; i++) {
     if (strcmp(argv[i], "|") == 0) {
+      argv[i] = NULL;
       if (argv[i + 1] == NULL) {
         fprintf(stderr, "mysh: piped to nothing\n");
         return;
       }
-      argv[i] = NULL;
-      run_pipe(argv, &argv[i + 1]);
-      return;
+      cmds[ncmds++] = &argv[i + 1];
     }
   }
-  pid_t pid = fork();
-  if (pid < 0) {
-    perror("fork");
-  } else if (pid == 0) {
-    if (outfile != NULL) {
-      int fd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (fd < 0) {
-        perror("open");
-        _exit(1);
-      }
-      dup2(fd, STDOUT_FILENO);
-      close(fd);
+
+  int prev_read = -1;
+  pid_t pids[MAX_ARGS];
+
+  for (int s = 0; s < ncmds; s++) {
+    int fds[2];
+    if (s < ncmds - 1 && pipe(fds) < 0) {
+      perror("pipe");
+      return;
     }
-    execvp(argv[0], argv);
-    perror(argv[0]);
-    _exit(1); // return would leave a duplicate child running in main's loop,
-              // only returning the run_command function, not closing the child
-    // argv[0] is the command, and argv is the list of arguments (including the
-    // command itself)
-  } else {
-    waitpid(pid, NULL, 0); // NULL means we send exit status code to the abyss
+    pids[s] = fork();
+    if (pids[s] < 0) {
+      perror("fork");
+    } else if (pids[s] == 0) {
+      if (prev_read != -1) {
+        dup2(prev_read, STDIN_FILENO);
+        close(prev_read);
+      }
+      if (s < ncmds - 1) {
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+      }
+      exec_with_redirs(cmds[s]);
+    } else {
+      if (prev_read != -1)
+        close(prev_read);
+      if (s < ncmds - 1) {
+        close(fds[1]);
+        prev_read = fds[0];
+      }
+    }
+  }
+
+  for (int s = 0; s < ncmds; s++) {
+    if (pids[s] > 0)
+      waitpid(pids[s], NULL, 0);
   }
 }
 
 int main(void) {
+  signal(SIGINT, SIG_IGN);
+
   char line[MAX_LINE];
   char *argv[MAX_ARGS];
 
