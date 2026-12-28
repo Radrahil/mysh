@@ -4,10 +4,11 @@ A minimal Unix shell written in C using POSIX system calls (`fork`, `execvp`, `w
 
 ## Features
 - Execute external commands with arguments (`ls -la`, `uname -m`)
-- Built-in `cd` and `exit` commands
-- `Ctrl-C` (`SIGINT`) handling — interrupts the running child process without killing `mysh`
-- Input and output redirection (`<` and `>`, combinable on the same command)
-- Arbitrary multi-stage pipelines (`cmd1 | cmd2 | cmd3`, including per-stage `<` / `>`)
+- Built-in `cd` (with `HOME` fallback and unset-`HOME` handling) and `exit`
+- POSIX pipeline semantics: built-ins only run in the parent shell when standalone (`cd /tmp | pwd` and `exit | echo hi` run isolated in pipeline child stages)
+- `Ctrl-C` (`SIGINT`) handling — interrupts foreground children without killing `mysh`
+- Input and output redirection (`<` and `>`, combinable on the same command, including standalone `> file` truncation)
+- Arbitrary multi-stage pipelines (`cmd1 | cmd2 | cmd3`, including per-stage `<` / `>`) with full syscall error cleanup and syntax validation
 
 ## Build & Run
 ```bash

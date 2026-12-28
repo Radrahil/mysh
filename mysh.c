@@ -53,7 +53,11 @@ static void exec_with_redirs(char **argv) {
       perror("open");
       _exit(1);
     }
-    dup2(fd_out, STDOUT_FILENO);
+    if (dup2(fd_out, STDOUT_FILENO) < 0) {
+      perror("dup2");
+      _exit(1);
+    }
+
     close(fd_out);
   }
 
@@ -63,8 +67,30 @@ static void exec_with_redirs(char **argv) {
       perror("open");
       _exit(1);
     }
-    dup2(fd_in, STDIN_FILENO);
+    if (dup2(fd_in, STDIN_FILENO) < 0) {
+      perror("dup2");
+      _exit(1);
+    }
     close(fd_in);
+  }
+
+  if (out == 0) {
+    _exit(0);
+  }
+
+  if (strcmp(argv[0], "exit") == 0)
+    _exit(0);
+  if (strcmp(argv[0], "cd") == 0) {
+    const char *dir = (argv[1] != NULL) ? argv[1] : getenv("HOME");
+    if (dir == NULL) {
+      fprintf(stderr, "mysh: HOME not set\n");
+      _exit(1);
+    }
+    if (chdir(dir) < 0) {
+      perror("cd");
+      _exit(1);
+    }
+    _exit(0);
   }
 
   execvp(argv[0], argv);
@@ -73,46 +99,91 @@ static void exec_with_redirs(char **argv) {
   _exit(1);
 }
 
-static void run_command(char **argv) {
+static int run_command(char **argv) {
   char **cmds[MAX_ARGS];
   int ncmds = 0;
   cmds[ncmds++] = argv;
 
+  if (strcmp(argv[0], "|") == 0) {
+    fprintf(stderr, "mysh: syntax error near |\n");
+    return 1;
+  }
+
   for (int i = 0; argv[i] != NULL; i++) {
     if (strcmp(argv[i], "|") == 0) {
       argv[i] = NULL;
-      if (argv[i + 1] == NULL) {
+      if (argv[i + 1] == NULL || strcmp(argv[i + 1], "|") == 0) {
         fprintf(stderr, "mysh: piped to nothing\n");
-        return;
+        return 1;
       }
       cmds[ncmds++] = &argv[i + 1];
     }
   }
 
+  if (ncmds == 1) {
+    if (strcmp(argv[0], "exit") == 0)
+      return 0;
+    if (strcmp(argv[0], "cd") == 0) {
+      const char *dir = (argv[1] != NULL) ? argv[1] : getenv("HOME");
+      if (dir == NULL) {
+        fprintf(stderr, "mysh: HOME not set\n");
+        return 1;
+      }
+      if (chdir(dir) < 0) {
+        perror("cd");
+        return 1;
+      }
+      return 1;
+    }
+  }
+
   int prev_read = -1;
+  int launched = 0;
   pid_t pids[MAX_ARGS];
 
   for (int s = 0; s < ncmds; s++) {
     int fds[2];
+
     if (s < ncmds - 1 && pipe(fds) < 0) {
       perror("pipe");
-      return;
-    }
-    pids[s] = fork();
-    if (pids[s] < 0) {
-      perror("fork");
-    } else if (pids[s] == 0) {
       if (prev_read != -1) {
-        dup2(prev_read, STDIN_FILENO);
+        close(prev_read);
+      }
+      break;
+    }
+
+    pids[s] = fork();
+
+    if (pids[s] < 0) {
+      if (prev_read != -1) {
         close(prev_read);
       }
       if (s < ncmds - 1) {
-        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+      }
+      perror("fork");
+      break;
+    } else if (pids[s] == 0) {
+      if (prev_read != -1) {
+        if (dup2(prev_read, STDIN_FILENO) < 0) {
+          perror("dup2");
+          _exit(1);
+        }
+        close(prev_read);
+      }
+
+      if (s < ncmds - 1) {
+        if (dup2(fds[1], STDOUT_FILENO) < 0) {
+          perror("dup2");
+          _exit(1);
+        }
         close(fds[0]);
         close(fds[1]);
       }
       exec_with_redirs(cmds[s]);
     } else {
+      launched++;
       if (prev_read != -1)
         close(prev_read);
       if (s < ncmds - 1) {
@@ -122,10 +193,12 @@ static void run_command(char **argv) {
     }
   }
 
-  for (int s = 0; s < ncmds; s++) {
+  for (int s = 0; s < launched; s++) {
     if (pids[s] > 0)
       waitpid(pids[s], NULL, 0);
   }
+
+  return 1;
 }
 
 int main(void) {
@@ -151,17 +224,8 @@ int main(void) {
     // Special commands are needed for exit and cd as execution in the child
     // fork would not impact parent
 
-    if (strcmp(argv[0], "exit") == 0)
+    if (!run_command(argv))
       break;
-
-    if (strcmp(argv[0], "cd") == 0) {
-      const char *dir = (argv[1] != NULL) ? argv[1] : getenv("HOME");
-      if (chdir(dir) < 0)
-        perror("cd");
-      continue;
-    }
-
-    run_command(argv);
   }
 
   return 0;
